@@ -1,6 +1,7 @@
 import * as BUI from "@thatopen/ui";
 import * as OBC from "@thatopen/components";
 import { parseIDSSpecList, type IDSSpecItem } from "../../../utils/idsSpecList";
+import { ensureThatOpenIdsSafetyPatch } from "../../../utils/patchThatOpenIdsSafety";
 
 export interface IDSPanelState {
   components: OBC.Components;
@@ -83,9 +84,13 @@ export const idsPanelTemplate: BUI.StatefullComponent<IDSPanelState> = (state) =
     el.appendChild(list);
   };
 
-  const setValidateEnabled = (enabled: boolean) => {
-    const btn = document.getElementById("ids-validate-btn") as any;
-    if (btn) btn.disabled = !enabled;
+  const showSummaryMessage = (message: string, tone: "info" | "error" | "success" = "info") => {
+    const summaryContainer = document.getElementById("ids-summary");
+    if (!summaryContainer) return;
+    const color =
+      tone === "error" ? "#f44336" : tone === "success" ? "#4caf50" : "rgba(255,255,255,0.55)";
+    summaryContainer.innerHTML = `<div style="padding: 0.75rem; text-align: center; color: ${color}; font-size: 0.8rem; line-height: 1.35;">${escapeHtml(message)}</div>`;
+    summaryContainer.scrollIntoView({ block: "nearest", behavior: "smooth" });
   };
 
   const updateResultsDisplay = () => {
@@ -128,16 +133,36 @@ export const idsPanelTemplate: BUI.StatefullComponent<IDSPanelState> = (state) =
       (s.passRate ?? 0) >= 80 ? "#4caf50" : (s.passRate ?? 0) >= 50 ? "#ff9800" : "#f44336";
     addRow("Pass rate", `${(s.passRate ?? 0).toFixed(1)}%`, rateColor);
 
+    const engineErrors = (s.engineErrors as string[] | undefined) ?? [];
+    if (engineErrors.length > 0) {
+      const errBox = document.createElement("div");
+      errBox.style.cssText =
+        "font-size: 0.72rem; color: #ff9800; margin-top: 0.35rem; line-height: 1.35; border-left: 3px solid #ff9800; padding-left: 0.5rem;";
+      errBox.textContent = `Engine could not finish ${engineErrors.length} rule(s): ${engineErrors.join("; ")}`;
+      summaryDiv.appendChild(errBox);
+    }
+
     const hint = document.createElement("p");
     hint.style.cssText =
       "font-size: 0.7rem; color: rgba(255,255,255,0.5); margin: 0.5rem 0 0 0; line-height: 1.3; border-left: 3px solid #64b5f6; padding-left: 0.5rem;";
+    const idsLower = (s.idsFileName as string | undefined)?.toLowerCase() ?? "";
+    const modelKey = String(s.modelId ?? s.modelName ?? "").toLowerCase();
+    const destiaIfc4Hint =
+      idsLower.includes("destia") && !modelKey.includes("ifc4") && !modelKey.includes("_ifc4")
+        ? " Destia IDS is for IFC4 Tekla exports (e.g. Testi_Silta_ifc4.ifc). For IFC2X3 use Vayla-internal_v1.0.ids."
+        : "";
     hint.textContent =
-      s.failed > 0
-        ? "Open the BCF panel to review failed elements, highlight them in the viewer, and download Excel / BCF."
-        : "All checked elements passed.";
+      (s.total ?? 0) === 0 && engineErrors.length === 0
+        ? `No elements matched the IDS applicability (entity type / IFC version).${destiaIfc4Hint}`
+        : engineErrors.length > 0
+          ? `Other rules may still be listed above.${destiaIfc4Hint} Partial results — That Open IDS engine bug on some properties.`
+          : s.failed > 0
+            ? `Open the BCF panel to review failed elements.${destiaIfc4Hint}`
+            : `All checked elements passed.${destiaIfc4Hint}`;
     summaryDiv.appendChild(hint);
 
     summaryContainer.appendChild(summaryDiv);
+    summaryContainer.scrollIntoView({ block: "nearest", behavior: "smooth" });
   };
 
   const loadIDSFromText = async (xml: string, fileName: string): Promise<boolean> => {
@@ -181,12 +206,9 @@ export const idsPanelTemplate: BUI.StatefullComponent<IDSPanelState> = (state) =
     currentReport = null;
     currentResults = null;
     updateSpecsDisplay();
-    setValidateEnabled(true);
-
-    const summaryContainer = document.getElementById("ids-summary");
-    if (summaryContainer) {
-      summaryContainer.innerHTML = `<div style="padding: 0.75rem; text-align: center; color: rgba(255,255,255,0.5); font-size: 0.8rem;">IDS loaded (${escapeHtml(String(specsSummary.length))} rules). Click Validate for a pass/fail summary.</div>`;
-    }
+    showSummaryMessage(
+      `IDS loaded (${specsSummary.length} rule${specsSummary.length === 1 ? "" : "s"}). Click Validate for a pass/fail summary.`
+    );
 
     console.log("[IDSPanel] Loaded", officialIds.list.size, "spec(s) from", fileName);
     return true;
@@ -211,24 +233,32 @@ export const idsPanelTemplate: BUI.StatefullComponent<IDSPanelState> = (state) =
     document.getElementById("ids-file-input")?.click();
   };
 
-  const runValidation = async () => {
+  const runValidation = async (trigger?: BUI.Button) => {
     if (isRunning) return;
     if (!loadedXml || specsSummary.length === 0) {
-      alert("Load an IDS file first.");
+      showSummaryMessage("Load an IDS file first (Load IDS), then click Validate.", "error");
       return;
     }
 
     isRunning = true;
-    const validateBtn = document.getElementById("ids-validate-btn");
-    if (validateBtn) {
-      (validateBtn as any).disabled = true;
-      (validateBtn as any).label = "Validating…";
-    }
+    if (trigger) trigger.loading = true;
+    showSummaryMessage("Validating model against IDS rules…");
 
     try {
+      ensureThatOpenIdsSafetyPatch();
+
+      if (!fragments.initialized) {
+        throw new Error(
+          "Fragments worker is not ready yet. Wait until the IFC model finishes loading, then try again."
+        );
+      }
+
       const modelsEntries = Array.from(fragments.list.entries());
       if (modelsEntries.length === 0) {
-        alert("No IFC models loaded. Please load a model first.");
+        showSummaryMessage(
+          "No IFC model in the viewer. Load an IFC from the Models panel (cube icon), then validate again.",
+          "error"
+        );
         return;
       }
 
@@ -244,25 +274,35 @@ export const idsPanelTemplate: BUI.StatefullComponent<IDSPanelState> = (state) =
 
       const failedBySpec = new Map<string, Map<number, string[]>>();
       const merged = new Map<string, Map<number, { pass: boolean }>>();
+      const engineErrors: string[] = [];
 
       for (const [, spec] of officialIds.list) {
-        const result = await spec.test(modelIdsRegex);
-        for (const [mid, items] of result) {
-          if (!merged.has(mid)) merged.set(mid, new Map());
-          const map = merged.get(mid)!;
-          if (!failedBySpec.has(mid)) failedBySpec.set(mid, new Map());
-          const perModel = failedBySpec.get(mid)!;
-          for (const [localId, r] of items) {
-            const cur = map.get(localId);
-            map.set(localId, { pass: (cur?.pass !== false) && r.pass });
-            if (!r.pass) {
-              const list = perModel.get(localId) ?? [];
-              list.push(spec.name);
-              perModel.set(localId, list);
+        try {
+          const result = await spec.test(modelIdsRegex);
+          for (const [mid, items] of result) {
+            if (!merged.has(mid)) merged.set(mid, new Map());
+            const map = merged.get(mid)!;
+            if (!failedBySpec.has(mid)) failedBySpec.set(mid, new Map());
+            const perModel = failedBySpec.get(mid)!;
+            for (const [localId, r] of items) {
+              const cur = map.get(localId);
+              map.set(localId, { pass: (cur?.pass !== false) && r.pass });
+              if (!r.pass) {
+                const list = perModel.get(localId) ?? [];
+                list.push(spec.name);
+                perModel.set(localId, list);
+              }
             }
           }
+        } catch (specError) {
+          const msg = specError instanceof Error ? specError.message : String(specError);
+          engineErrors.push(`${spec.name}: ${msg}`);
+          console.error(`[IDSPanel] Spec "${spec.name}" validation error:`, specError);
         }
       }
+
+      // Always show a report: engine errors on some/all specs must not crash Validate.
+      // Missing results for errored specs simply leave those elements unchecked in merged maps.
 
       const { pass, fail } = officialIds.getModelIdMap(merged as any);
       const totalPass = Object.values(pass).reduce((s, set) => s + (set?.size ?? 0), 0);
@@ -332,6 +372,7 @@ export const idsPanelTemplate: BUI.StatefullComponent<IDSPanelState> = (state) =
           idsFileName: loadedFileName,
           modelName,
           modelId,
+          engineErrors,
         },
         failModelIdMap: fail,
         failures,
@@ -356,14 +397,17 @@ export const idsPanelTemplate: BUI.StatefullComponent<IDSPanelState> = (state) =
       updateResultsDisplay();
     } catch (error) {
       console.error("[IDSPanel] Error running validation:", error);
-      alert(`Error running validation: ${error instanceof Error ? error.message : "Unknown error"}`);
+      const msg = error instanceof Error ? error.message : "Unknown error";
+      showSummaryMessage(`Validation failed: ${msg}`, "error");
     } finally {
       isRunning = false;
-      if (validateBtn) {
-        (validateBtn as any).disabled = false;
-        (validateBtn as any).label = "Validate";
-      }
+      if (trigger) trigger.loading = false;
     }
+  };
+
+  const onValidateClick = (e: Event) => {
+    const target = (e.target as HTMLElement | null)?.closest?.("bim-button") as BUI.Button | null;
+    void runValidation(target ?? undefined);
   };
 
   const loadButton = BUI.Component.create<BUI.Button>(() => {
@@ -384,8 +428,7 @@ export const idsPanelTemplate: BUI.StatefullComponent<IDSPanelState> = (state) =
         id="ids-validate-btn"
         label="Validate"
         icon="material-symbols:verified"
-        @click=${runValidation}
-        ?disabled=${true}
+        @click=${onValidateClick}
         style="width: auto; min-width: 0; padding: 0.35rem 0.6rem; font-size: 0.8rem;"
       ></bim-button>
     `;
